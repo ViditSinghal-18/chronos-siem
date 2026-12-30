@@ -28,6 +28,7 @@ typedef struct {
 
     /* All 10 Mandatory Data Structures */
     RingBuffer ring_buffer;       /* 1a. Circular Queue */
+    struct FailureStamp *first_failure, *last_failure;
     MonotonicDeque fail_deque;    /* 1b. Sliding-Window Monotonic Deque */
     CircularLinkedList sensors;   /* 2b. Circular Linked List (round-robin sensors) */
     ActionStack undo_stack;       /* 3a. Linked-list Stack (Undo) */

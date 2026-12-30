@@ -52,6 +52,11 @@ static SegBucket query_node(const SegTree *st, int node, int l, int r, int ql, i
     return merge_buckets(left_res, right_res);
 }
 
+const SegBucket *segtree_bucket(const SegTree *st, int logical) {
+    if (!st || logical < 0 || logical >= SEGTREE_WINDOW) return NULL;
+    return &st->leaves[(st->oldest + logical) % SEGTREE_WINDOW];
+}
+
 void segtree_init(SegTree *st, uint64_t now_sec) {
     if (!st) return;
     memset(st, 0, sizeof(*st));
@@ -64,13 +69,17 @@ void segtree_advance_to(SegTree *st, uint64_t now_sec) {
     uint64_t delta = now_sec - st->current_sec;
     if (delta >= SEGTREE_WINDOW) {
         memset(st->leaves, 0, sizeof(st->leaves));
+        memset(st->tree, 0, sizeof(st->tree));
+        st->oldest = 0;
     } else {
-        size_t shift = (size_t)delta;
-        memmove(&st->leaves[0], &st->leaves[shift], (SEGTREE_WINDOW - shift) * sizeof(SegBucket));
-        memset(&st->leaves[SEGTREE_WINDOW - shift], 0, shift * sizeof(SegBucket));
+        while (delta--) {
+            int expired = st->oldest;
+            st->leaves[expired] = (SegBucket){0};
+            point_update(st, 1, 0, SEGTREE_WINDOW - 1, expired);
+            st->oldest = (expired + 1) % SEGTREE_WINDOW;
+        }
     }
     st->current_sec = now_sec;
-    build_tree(st, 1, 0, SEGTREE_WINDOW - 1);
 }
 
 void segtree_record(SegTree *st, uint64_t now_sec, bool is_anomaly, int risk_score) {
@@ -78,7 +87,7 @@ void segtree_record(SegTree *st, uint64_t now_sec, bool is_anomaly, int risk_sco
     double t0 = chronos_now_us();
 
     segtree_advance_to(st, now_sec);
-    int idx = SEGTREE_WINDOW - 1;
+    int idx = (st->oldest + SEGTREE_WINDOW - 1) % SEGTREE_WINDOW;
     st->leaves[idx].total_events++;
     if (is_anomaly) {
         st->leaves[idx].anomaly_events++;
@@ -98,6 +107,8 @@ SegQueryResult segtree_query(SegTree *st, int start_idx, int end_idx) {
     if (!st) return res;
 
     if (start_idx < 0) start_idx = 0;
+    if (start_idx >= SEGTREE_WINDOW) start_idx = SEGTREE_WINDOW - 1;
+    if (end_idx < 0) end_idx = 0;
     if (end_idx >= SEGTREE_WINDOW) end_idx = SEGTREE_WINDOW - 1;
     if (start_idx > end_idx) {
         int tmp = start_idx;
@@ -107,7 +118,14 @@ SegQueryResult segtree_query(SegTree *st, int start_idx, int end_idx) {
 
     double t0 = chronos_now_us();
     int visited = 0;
-    SegBucket agg = query_node(st, 1, 0, SEGTREE_WINDOW - 1, start_idx, end_idx, &visited);
+    int lo = (st->oldest + start_idx) % SEGTREE_WINDOW;
+    int hi = (st->oldest + end_idx) % SEGTREE_WINDOW;
+    int last = SEGTREE_WINDOW - 1;
+    SegBucket agg = query_node(st, 1, 0, last, lo, lo <= hi ? hi : last, &visited);
+    if (lo > hi) {
+        SegBucket tail = query_node(st, 1, 0, last, 0, hi, &visited);
+        agg = merge_buckets(agg, tail);
+    }
     double elapsed = chronos_now_us() - t0;
 
     st->total_queries++;

@@ -9,20 +9,25 @@ static int entry_cmp(const HeapEntry *a, const HeapEntry *b) {
     if (a->failed_logins != b->failed_logins) {
         return a->failed_logins > b->failed_logins ? 1 : -1;
     }
-    return a->last_seen_ms >= b->last_seen_ms ? 1 : -1;
+    if (a->last_seen_ms != b->last_seen_ms) return a->last_seen_ms > b->last_seen_ms ? 1 : -1;
+    return strcmp(a->ip, b->ip);
 }
 
-static void swap_entries(HeapEntry *a, HeapEntry *b) {
+static void swap_entries(MaxHeap *h, HeapEntry *a, HeapEntry *b) {
     HeapEntry tmp = *a;
     *a = *b;
     *b = tmp;
+    if (h->positions) {
+        h->positions[a->slot_id] = (size_t)(a - h->nodes) + 1;
+        h->positions[b->slot_id] = (size_t)(b - h->nodes) + 1;
+    }
 }
 
 static void sift_up(MaxHeap *h, size_t idx) {
     while (idx > 0) {
         size_t parent = (idx - 1) / 2;
         if (entry_cmp(&h->nodes[idx], &h->nodes[parent]) > 0) {
-            swap_entries(&h->nodes[idx], &h->nodes[parent]);
+            swap_entries(h, &h->nodes[idx], &h->nodes[parent]);
             idx = parent;
         } else {
             break;
@@ -43,7 +48,7 @@ static void sift_down(MaxHeap *h, size_t idx) {
             largest = right;
         }
         if (largest != idx) {
-            swap_entries(&h->nodes[idx], &h->nodes[largest]);
+            swap_entries(h, &h->nodes[idx], &h->nodes[largest]);
             idx = largest;
         } else {
             break;
@@ -54,7 +59,11 @@ static void sift_down(MaxHeap *h, size_t idx) {
 bool heap_init(MaxHeap *h, size_t capacity) {
     if (!h || capacity == 0) return false;
     h->nodes = (HeapEntry *)calloc(capacity, sizeof(HeapEntry));
-    if (!h->nodes) return false;
+    h->positions = calloc(capacity, sizeof(*h->positions));
+    if (!h->nodes || !h->positions) {
+        heap_free(h);
+        return false;
+    }
     h->size = 0;
     h->capacity = capacity;
     h->heap_ops = 0;
@@ -64,6 +73,8 @@ bool heap_init(MaxHeap *h, size_t capacity) {
 
 void heap_free(MaxHeap *h) {
     if (!h) return;
+    free(h->positions);
+    h->positions = NULL;
     free(h->nodes);
     h->nodes = NULL;
     h->size = 0;
@@ -72,6 +83,7 @@ void heap_free(MaxHeap *h) {
 
 void heap_clear(MaxHeap *h) {
     if (!h) return;
+    if (h->positions) memset(h->positions, 0, h->capacity * sizeof(*h->positions));
     h->size = 0;
     h->heap_ops = 0;
     h->last_op_us = 0.0;
@@ -81,42 +93,28 @@ void heap_upsert(MaxHeap *h, const HeapEntry *entry) {
     if (!h || !h->nodes || !entry) return;
     double t0 = chronos_now_us();
 
-    for (size_t i = 0; i < h->size; i++) {
-        if (strcmp(h->nodes[i].ip, entry->ip) == 0) {
-            h->nodes[i] = *entry;
-            sift_up(h, i);
-            sift_down(h, i);
-            h->heap_ops++;
-            h->last_op_us = chronos_now_us() - t0;
-            return;
-        }
-    }
-
-    if (h->size < h->capacity) {
-        h->nodes[h->size] = *entry;
-        sift_up(h, h->size);
-        h->size++;
-        h->heap_ops++;
+    /* One position per session. Capacity matches the hash table. */
+    if (entry->slot_id >= h->capacity) return;
+    size_t pos = h->positions[entry->slot_id];
+    if (!pos) {
+        size_t i = h->size++;
+        h->nodes[i] = *entry;
+        h->positions[entry->slot_id] = i + 1;
+        sift_up(h, i);
     } else {
-        /* Find minimum leaf in second half and replace if new entry is higher priority */
-        size_t min_idx = h->size / 2;
-        for (size_t i = min_idx + 1; i < h->size; i++) {
-            if (entry_cmp(&h->nodes[i], &h->nodes[min_idx]) < 0) {
-                min_idx = i;
-            }
-        }
-        if (entry_cmp(entry, &h->nodes[min_idx]) > 0) {
-            h->nodes[min_idx] = *entry;
-            sift_up(h, min_idx);
-            h->heap_ops++;
-        }
+        size_t i = pos - 1;
+        int change = entry_cmp(entry, &h->nodes[i]);
+        h->nodes[i] = *entry;
+        if (change > 0) sift_up(h, i);
+        if (change < 0) sift_down(h, i);
     }
+    h->heap_ops++;
     h->last_op_us = chronos_now_us() - t0;
 }
 
 size_t heap_top_k(const MaxHeap *h, HeapEntry *out, size_t k) {
     if (!h || !h->nodes || !out || k == 0 || h->size == 0) return 0;
-    MaxHeap tmp;
+    MaxHeap tmp = {0}; /* Snapshot swaps never change live positions. */
     tmp.nodes = (HeapEntry *)malloc(h->size * sizeof(HeapEntry));
     if (!tmp.nodes) return 0;
     memcpy(tmp.nodes, h->nodes, h->size * sizeof(HeapEntry));

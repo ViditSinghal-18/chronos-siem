@@ -12,6 +12,8 @@ typedef enum {
 } HashSlotState;
 
 typedef struct {
+    size_t slot_id; /* Stable until the table is cleared. */
+    size_t recent_failures;
     char ip[32];
     uint64_t total_events;
     uint64_t failed_logins;

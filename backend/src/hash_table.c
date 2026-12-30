@@ -111,6 +111,7 @@ IPSession *ht_upsert(DoubleHashTable *ht, const char *ip, bool *created_new) {
             HashSlot *ins = &ht->slots[target];
             memset(ins, 0, sizeof(*ins));
             ins->state = SLOT_OCCUPIED;
+            ins->data.slot_id = (size_t)(ins - ht->slots);
             chronos_strlcpy(ins->data.ip, ip, sizeof(ins->data.ip));
             dll_init(&ins->data.history, 24);
             ht->count++;
@@ -124,6 +125,7 @@ IPSession *ht_upsert(DoubleHashTable *ht, const char *ip, bool *created_new) {
         HashSlot *ins = &ht->slots[first_deleted];
         memset(ins, 0, sizeof(*ins));
         ins->state = SLOT_OCCUPIED;
+        ins->data.slot_id = (size_t)(ins - ht->slots);
         chronos_strlcpy(ins->data.ip, ip, sizeof(ins->data.ip));
         dll_init(&ins->data.history, 24);
         ht->count++;

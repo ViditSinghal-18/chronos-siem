@@ -58,6 +58,54 @@ static uint32_t rng_next(SiemEngine *eng) {
     return x;
 }
 
+/* The session table owns stable slots. Release stamps before clearing it. */
+typedef struct FailureStamp {
+    uint64_t ms;
+    IPSession *session;
+    struct FailureStamp *next;
+} FailureStamp;
+
+static void remove_oldest_failure(SiemEngine *eng) {
+    FailureStamp *stamp = eng->first_failure;
+    stamp->session->recent_failures--;
+    eng->first_failure = stamp->next;
+    if (!eng->first_failure) eng->last_failure = NULL;
+    free(stamp);
+}
+
+static void clear_failures(SiemEngine *eng) {
+    while (eng->first_failure) remove_oldest_failure(eng);
+    dq_clear(&eng->fail_deque);
+}
+
+/* Count events in (now - 12s, now]. After any count falls, discard
+   stale maxima and rebuild the decreasing deque from current counts. */
+static void update_failures(SiemEngine *eng, uint64_t now, IPSession *failed) {
+    bool expired = false;
+    while (eng->first_failure && now >= eng->first_failure->ms &&
+           now - eng->first_failure->ms >= eng->fail_deque.window_ms) {
+        remove_oldest_failure(eng);
+        expired = true;
+    }
+    if (expired) {
+        dq_clear(&eng->fail_deque);
+        for (size_t i = 0; i < eng->ip_table.capacity; ++i) {
+            HashSlot *slot = &eng->ip_table.slots[i];
+            if (slot->state == SLOT_OCCUPIED && slot->data.recent_failures)
+                dq_push(&eng->fail_deque, now, (int)slot->data.recent_failures);
+        }
+    }
+    if (!failed) return;
+    FailureStamp *stamp = malloc(sizeof(*stamp));
+    if (!stamp) return;
+    *stamp = (FailureStamp){now, failed, NULL};
+    if (eng->last_failure) eng->last_failure->next = stamp;
+    else eng->first_failure = stamp;
+    eng->last_failure = stamp;
+    failed->recent_failures++;
+    dq_push(&eng->fail_deque, now, (int)failed->recent_failures);
+}
+
 static void ingest_event_locked(SiemEngine *eng, const char *src_ip, const char *dst_host,
                                 const char *username, const char *endpoint, const char *payload,
                                 const char *action, int base_severity, int base_risk,
@@ -128,11 +176,7 @@ static void ingest_event_locked(SiemEngine *eng, const char *src_ip, const char 
     else if (effective_risk >= 55 || hit) effective_sev = SEV_HIGH;
 
     /* 3. Monotonic Deque: track fail velocity */
-    if (is_fail && sess) {
-        dq_push(&eng->fail_deque, now_ms, (int)sess->failed_logins);
-    } else {
-        dq_evict_expired(&eng->fail_deque, now_ms);
-    }
+    update_failures(eng, now_ms, is_fail ? sess : NULL);
 
     /* 4. Circular Queue (Ring Buffer) */
     LogEvent ev;
@@ -160,6 +204,7 @@ static void ingest_event_locked(SiemEngine *eng, const char *src_ip, const char 
         HeapEntry he;
         memset(&he, 0, sizeof(he));
         chronos_strlcpy(he.ip, sess->ip, sizeof(he.ip));
+        he.slot_id = sess->slot_id;
         he.risk_score = sess->risk_score;
         he.failed_logins = sess->failed_logins;
         he.sig_hits = sess->sig_hits;
@@ -208,6 +253,7 @@ static void ingest_event_locked(SiemEngine *eng, const char *src_ip, const char 
             HeapEntry he;
             memset(&he, 0, sizeof(he));
             chronos_strlcpy(he.ip, sess->ip, sizeof(he.ip));
+            he.slot_id = sess->slot_id;
             he.risk_score = sess->risk_score;
             he.failed_logins = sess->failed_logins;
             he.sig_hits = sess->sig_hits;
@@ -258,7 +304,7 @@ bool siem_init(SiemEngine *eng) {
     if (!ht_init(&eng->ip_table, 131)) return false;
     if (!trie_init(&eng->sig_trie)) return false;
     trie_seed_defaults(&eng->sig_trie);
-    if (!heap_init(&eng->top_k_heap, 128)) return false;
+    if (!heap_init(&eng->top_k_heap, eng->ip_table.capacity)) return false;
     if (!rb_init(&eng->block_tree)) return false;
     segtree_init(&eng->seg_tree, chronos_epoch_ms() / 1000ULL);
     if (!skiplist_init(&eng->alert_skiplist, 256)) return false;
@@ -272,6 +318,7 @@ void siem_destroy(SiemEngine *eng) {
     if (!eng) return;
     chronos_mutex_lock(&eng->lock);
     ring_free(&eng->ring_buffer);
+    clear_failures(eng);
     dq_free(&eng->fail_deque);
     cll_free(&eng->sensors);
     action_stack_free(&eng->undo_stack);
@@ -338,7 +385,19 @@ void siem_simulate(SiemEngine *eng, const char *mode, JsonBuf *resp_out) {
     if (strcmp(m, "reset") == 0 || strcmp(m, "normal") == 0) {
         if (strcmp(m, "reset") == 0) {
             ring_clear(&eng->ring_buffer);
-            dq_clear(&eng->fail_deque);
+            clear_failures(eng);
+            eng->next_event_id = eng->next_alert_id = 0;
+            eng->start_epoch_ms = chronos_epoch_ms();
+            eng->rng_state = 0x51E4CAFEU;
+            eng->sig_trie.total_hits = 0;
+            eng->sig_trie.last_hit[0] = 0;
+            eng->sig_trie.last_op_us = 0;
+            eng->sensors.cursor = eng->sensors.head;
+            CLLNode *sensor = eng->sensors.head;
+            for (size_t i = 0; i < eng->sensors.count; ++i) {
+                sensor->events_ingested = 0;
+                sensor = sensor->next;
+            }
             action_stack_clear(&eng->undo_stack);
             action_stack_clear(&eng->redo_stack);
             ht_clear(&eng->ip_table);
@@ -346,6 +405,7 @@ void siem_simulate(SiemEngine *eng, const char *mode, JsonBuf *resp_out) {
             rb_clear(&eng->block_tree);
             segtree_init(&eng->seg_tree, chronos_epoch_ms() / 1000ULL);
             skiplist_clear(&eng->alert_skiplist);
+            eng->alert_skiplist.rng_state = 0xC0FFEE42U;
             graph_clear(&eng->attack_graph);
             eng->total_events = 0;
             eng->total_anomalies = 0;
@@ -496,6 +556,7 @@ static void sync_ip_block_state_locked(SiemEngine *eng, const char *ip, bool blo
         HeapEntry he;
         memset(&he, 0, sizeof(he));
         chronos_strlcpy(he.ip, s->ip, sizeof(he.ip));
+        he.slot_id = s->slot_id;
         he.risk_score = s->risk_score;
         he.failed_logins = s->failed_logins;
         he.sig_hits = s->sig_hits;
@@ -614,7 +675,7 @@ void siem_state_json(SiemEngine *eng, JsonBuf *out) {
 
     uint64_t now_ms = chronos_epoch_ms();
     segtree_advance_to(&eng->seg_tree, now_ms / 1000ULL);
-    dq_evict_expired(&eng->fail_deque, now_ms);
+    update_failures(eng, now_ms, NULL);
 
     size_t rb_reds = 0, rb_blacks = 0;
     int rb_bh = 0, rb_h = 0;
@@ -626,12 +687,12 @@ void siem_state_json(SiemEngine *eng, JsonBuf *out) {
 
     jbuf_appendf(out,
                  "{\"status\":\"CONNECTED\",\"timestamp_ms\":%llu,\"active_mode\":\"%s\","
-                 "\"kpis\":{\"total_events\":%llu,\"total_anomalies\":%llu,"
+                 "\"kpis\":{\"total_events\":%llu,\"total_anomalies\":%d,\"anomalies_since_reset\":%llu,"
                  "\"events_per_sec\":%.2f,\"blocked_ips\":%zu,"
                  "\"max_fail_velocity\":%d,\"pipeline_us\":%.2f,\"active_ips\":%zu},",
                  (unsigned long long)now_ms, eng->active_mode,
                  (unsigned long long)eng->total_events,
-                 (unsigned long long)eng->total_anomalies,
+                 seg_full.anomaly_events, (unsigned long long)eng->total_anomalies,
                  (double)seg_full.total_events / 60.0,
                  eng->block_tree.node_count,
                  dq_max(&eng->fail_deque),
@@ -700,9 +761,9 @@ void siem_state_json(SiemEngine *eng, JsonBuf *out) {
     for (int i = 0; i < SEGTREE_WINDOW; i++) {
         if (i > 0) jbuf_appendf(out, ",");
         jbuf_appendf(out, "{\"sec\":%d,\"total\":%d,\"anomalies\":%d,\"max_risk\":%d}",
-                     i, eng->seg_tree.leaves[i].total_events,
-                     eng->seg_tree.leaves[i].anomaly_events,
-                     eng->seg_tree.leaves[i].max_risk);
+                     i, segtree_bucket(&eng->seg_tree, i)->total_events,
+                     segtree_bucket(&eng->seg_tree, i)->anomaly_events,
+                     segtree_bucket(&eng->seg_tree, i)->max_risk);
     }
     jbuf_appendf(out, "],");
 

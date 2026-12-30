@@ -5,6 +5,7 @@
 
 /* Unit V: Binary Max-Heap Priority Queue maintaining Top-K Threat Actors */
 typedef struct {
+    size_t slot_id;
     char ip[32];
     int risk_score;
     uint64_t failed_logins;
@@ -15,6 +16,7 @@ typedef struct {
 
 typedef struct {
     HeapEntry *nodes;
+    size_t *positions; /* session slot -> heap index + 1, zero means absent */
     size_t size;
     size_t capacity;
     uint64_t heap_ops;

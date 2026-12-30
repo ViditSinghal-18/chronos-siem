@@ -16,6 +16,7 @@ typedef struct {
 typedef struct {
     SegBucket leaves[SEGTREE_WINDOW];
     SegBucket tree[4 * SEGTREE_WINDOW];
+    int oldest; /* Physical index of logical bucket zero. */
     uint64_t current_sec;
     uint64_t total_queries;
     double last_op_us;
@@ -32,6 +33,7 @@ typedef struct {
     double latency_us;
 } SegQueryResult;
 
+const SegBucket *segtree_bucket(const SegTree *st, int logical);
 void segtree_init(SegTree *st, uint64_t now_sec);
 void segtree_advance_to(SegTree *st, uint64_t now_sec);
 void segtree_record(SegTree *st, uint64_t now_sec, bool is_anomaly, int risk_score);
