@@ -1,0 +1,9 @@
+.git
+.gitignore
+node_modules
+frontend/node_modules
+frontend/dist
+backend/chronos_siem
+backend/chronos_siem.exe
+*.log
+.DS_Store
